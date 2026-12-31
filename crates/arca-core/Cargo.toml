@@ -1,0 +1,8 @@
+[package]
+name = "arca-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lzvn-core = "0.1.3"

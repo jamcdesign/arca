@@ -1,0 +1,18 @@
+[package]
+name = "arca-review"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone on purpose: not a member of the main workspace.
+[workspace]
+
+[dependencies]
+arca-core = { path = "../../crates/arca-core" }
+lzvn-core = "0.1.3"
+
+# Same arithmetic behaviour as the project's release profile (overflow-checks on),
+# but fast enough for the fuzz loops.
+[profile.dev]
+opt-level = 1
+overflow-checks = true

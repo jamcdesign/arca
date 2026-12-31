@@ -1,0 +1,13 @@
+[package]
+name = "arca-mount"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+arca-core = { path = "../arca-core" }
+winfsp = "0.13.3"
+winfsp-sys = "0.12.2"
+
+[build-dependencies]
+winfsp = { version = "0.13.3", features = ["build"] }
