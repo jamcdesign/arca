@@ -83,7 +83,15 @@ struct Entry {
 
 struct Listing {
     entries: Vec<Entry>,
-    by_key: HashMap<String, usize>,
+    /// Hash of each entry's key to the first entry that has it.
+    by_key: HashMap<u64, u32>,
+}
+
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub struct Handle {
@@ -153,7 +161,9 @@ impl ArcaFs {
         let mut by_key = HashMap::new();
         for child in self.volume.read_dir(dir).map_err(map_error)? {
             // One damaged entry must not hide the rest of the folder.
-            let Ok(inode) = self.volume.inode(child.file_id) else { continue };
+            let Ok(mut inode) = self.volume.inode(child.file_id) else { continue };
+            // The entry carries the name already.
+            inode.name = None;
             let name = windows_name(&child.name);
             let entry = if inode.is_symlink() {
                 match self.follow(dir, &inode, 0) {
@@ -163,9 +173,11 @@ impl ArcaFs {
             } else {
                 Entry { name, inode, readable: true }
             };
-            by_key.entry(self.key(&entry.name)).or_insert(entries.len());
+            by_key.entry(key_hash(&self.key(&entry.name))).or_insert(entries.len() as u32);
             entries.push(entry);
         }
+        entries.shrink_to_fit();
+        by_key.shrink_to_fit();
         let listing = Arc::new(Listing { entries, by_key });
         let mut cache = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         if cache.1 + listing.entries.len() > LISTING_CACHE_ENTRIES {
@@ -192,8 +204,15 @@ impl ArcaFs {
                 return Err(status(STATUS_OBJECT_PATH_NOT_FOUND));
             }
             let listing = self.listing(current.inode.ino)?;
-            let index = listing.by_key.get(&self.key(part)).ok_or(status(missing))?;
-            current = listing.entries[*index].clone();
+            let key = self.key(part);
+            let first = *listing.by_key.get(&key_hash(&key)).ok_or(status(missing))? as usize;
+            // Two names can share a hash: check, and look through the folder if so.
+            let found = if self.key(&listing.entries[first].name) == key {
+                &listing.entries[first]
+            } else {
+                listing.entries.iter().find(|e| self.key(&e.name) == key).ok_or(status(missing))?
+            };
+            current = found.clone();
         }
         Ok(current)
     }

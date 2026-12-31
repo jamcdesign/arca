@@ -107,7 +107,7 @@ struct Mounted {
 
 /// Reads every folder name of a freshly mounted drive once, in the background,
 /// so that later searches and listings are answered from memory. It only reads.
-fn warm_names(root: String, stop: Arc<AtomicBool>) {
+fn warm_names(root: String, stop: Arc<AtomicBool>, container: &'static Container) {
     let mut pending = vec![PathBuf::from(root)];
     while let Some(dir) = pending.pop() {
         if stop.load(Ordering::Relaxed) {
@@ -120,6 +120,9 @@ fn warm_names(root: String, stop: Arc<AtomicBool>) {
             }
         }
     }
+    // The names are now kept by the file system; the raw blocks they came from
+    // are no longer needed in memory.
+    container.clear_cache();
 }
 
 impl Drop for Mounted {
@@ -184,7 +187,7 @@ fn mount(container: Container, slot: u32, mount_point: &str) -> AnyResult<Mounte
         let root = format!(r"{root}\");
         eject::announce_drive(&root, true);
         let (path, stop) = (root.clone(), mounted.stop_warming.clone());
-        mounted.warming = std::thread::Builder::new().name("names".into()).spawn(move || warm_names(path, stop)).ok();
+        mounted.warming = std::thread::Builder::new().name("names".into()).spawn(move || warm_names(path, stop, container)).ok();
         mounted.root = Some(root);
     }
     Ok(mounted)

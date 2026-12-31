@@ -137,7 +137,7 @@ impl NxSuperblock {
 const MAX_DESC_BLOCKS: u32 = 1 << 16;
 
 /// Verified metadata blocks kept in memory, at most this many.
-const CACHE_BLOCKS: usize = 131_072;
+const CACHE_BLOCKS: usize = 16_384;
 
 pub struct Container {
     source: Box<dyn BlockSource>,
@@ -255,6 +255,13 @@ impl Container {
         self.source
             .read_exact_at(paddr * self.superblock.block_size as u64, &mut block)?;
         Ok(block)
+    }
+
+    /// Forgets the metadata blocks kept in memory. They are read again when needed.
+    pub fn clear_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+        cache.shrink_to_fit();
     }
 
     /// Reads one metadata block and verifies its checksum.
