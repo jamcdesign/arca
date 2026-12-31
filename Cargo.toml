@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/arca-core", "crates/arca-inspect", "crates/arca-mount"]
+members = ["crates/arca-core", "crates/arca-inspect", "crates/arca-mount", "crates/arca-write"]
 
 [workspace.package]
 version = "0.1.0"

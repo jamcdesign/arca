@@ -1,0 +1,149 @@
+//! The empty transaction, on the container written by macOS that arca-core's
+//! tests use.
+
+use arca_core::container::Container;
+use arca_core::source::MemSource;
+use arca_core::spaceman::Spaceman;
+use arca_core::volume::Volume;
+use arca_write::{plan_empty_checkpoint, Commit, Device};
+
+fn fixture() -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../arca-core/tests/fixtures/dfvfs-apfs.raw");
+    std::fs::read(path).unwrap()
+}
+
+fn open(image: &[u8]) -> Container {
+    Container::open(Box::new(MemSource(image.to_vec()))).unwrap()
+}
+
+/// Everything a reader can check without knowing what the files are.
+fn assert_healthy(image: &[u8], xid: u64) {
+    let c = open(image);
+    assert_eq!(c.xid(), xid);
+    let space = Spaceman::load(&c).unwrap();
+    let check = space.check(&c).unwrap();
+    assert_eq!(check.free_counted, space.free_count);
+    Volume::open(&c, 0).unwrap();
+}
+
+struct Memory(Vec<u8>);
+
+impl Device for Memory {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.0[offset as usize..offset as usize + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn commit_on(image: &[u8]) -> Commit {
+    plan_empty_checkpoint(&open(image)).unwrap()
+}
+
+#[test]
+fn one_transaction_later_and_nothing_else_changed() {
+    let before = fixture();
+    let c = open(&before);
+    let (xid, sb) = (c.xid(), c.superblock().clone());
+    let commit = commit_on(&before);
+    assert_eq!(commit.xid, xid + 1);
+
+    let mut device = Memory(before.clone());
+    commit.apply(&mut device).unwrap();
+    let after = device.0;
+    assert_healthy(&after, xid + 1);
+
+    // Only blocks of the two checkpoint areas may differ.
+    let size = sb.block_size as usize;
+    let in_areas = |block: u64| {
+        (sb.xp_desc_base..sb.xp_desc_base + sb.xp_desc_blocks as u64).contains(&block)
+            || (sb.xp_data_base..sb.xp_data_base + sb.xp_data_blocks as u64).contains(&block)
+    };
+    for (block, (old, new)) in before.chunks(size).zip(after.chunks(size)).enumerate() {
+        assert!(old == new || in_areas(block as u64), "block {block} changed");
+    }
+
+    let mut device = Memory(after);
+    commit.finish_unmount(&mut device).unwrap();
+    assert_healthy(&device.0, xid + 1);
+    assert_eq!(&device.0[..size], &commit.superblock.data[..]);
+}
+
+#[test]
+fn many_transactions_go_around_the_checkpoint_areas() {
+    let mut image = fixture();
+    let c = open(&image);
+    let start = c.xid();
+    let rounds = (c.superblock().xp_desc_blocks.max(c.superblock().xp_data_blocks) * 3) as u64;
+    drop(c);
+    for n in 1..=rounds {
+        let commit = commit_on(&image);
+        let mut device = Memory(image);
+        commit.apply(&mut device).unwrap();
+        image = device.0;
+        assert_healthy(&image, start + n);
+    }
+}
+
+#[test]
+fn a_power_cut_at_any_point_leaves_a_valid_checkpoint() {
+    let before = fixture();
+    let xid = open(&before).xid();
+    let commit = commit_on(&before);
+    let size = commit.block_size as u64;
+    let write = |image: &mut Vec<u8>, block: u64, data: &[u8]| {
+        let at = (block * size) as usize;
+        image[at..at + data.len()].copy_from_slice(data);
+    };
+
+    // Any subset of the first phase may have reached the disk, in any order;
+    // prefixes and suffixes cover each single write being present or missing.
+    for cut in 0..=commit.phase_a.len() {
+        let mut prefix = before.clone();
+        let mut suffix = before.clone();
+        for w in &commit.phase_a[..cut] {
+            write(&mut prefix, w.block, &w.data);
+        }
+        for w in &commit.phase_a[cut..] {
+            write(&mut suffix, w.block, &w.data);
+        }
+        assert_healthy(&prefix, xid);
+        assert_healthy(&suffix, xid);
+    }
+
+    // The superblock itself torn at every sector boundary. Its checksum decides:
+    // either the old checkpoint or the new one, whole. (The new one can win with
+    // a partial write when the rest of the slot already held the same bytes, as
+    // it does when an older superblock was there.)
+    let mut complete = before.clone();
+    for w in &commit.phase_a {
+        write(&mut complete, w.block, &w.data);
+    }
+    for sectors in 0..=8 {
+        let mut torn = complete.clone();
+        write(&mut torn, commit.superblock.block, &commit.superblock.data[..sectors * 512]);
+        let seen = open(&torn).xid();
+        assert!(seen == xid || seen == xid + 1);
+        assert_healthy(&torn, seen);
+        // Garbage in the torn part instead of the old bytes: never the new one
+        // unless every byte of it arrived.
+        let mut garbage = complete.clone();
+        let mut block = commit.superblock.data.clone();
+        for byte in &mut block[sectors * 512..] {
+            *byte = 0xA5;
+        }
+        write(&mut garbage, commit.superblock.block, &block);
+        assert_healthy(&garbage, if sectors == 8 { xid + 1 } else { xid });
+    }
+
+    // The negative control: a superblock without its first phase must not be
+    // possible, because the flush comes first; if it happened, a reader has to
+    // notice rather than trust it.
+    let mut wrong_order = before.clone();
+    write(&mut wrong_order, commit.superblock.block, &commit.superblock.data);
+    let reader = Container::open(Box::new(MemSource(wrong_order))).unwrap();
+    assert_eq!(reader.xid(), xid, "a reader fell for a checkpoint whose objects were never written");
+}
