@@ -37,6 +37,8 @@ enum Op {
     Put(String, Vec<u8>),
     Remove(String),
     Rename(String, String),
+    Write(String, u64, Vec<u8>),
+    Truncate(String, u64),
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -97,7 +99,7 @@ pub fn run(image: &Path, seed: u64, transactions: usize, mirror: &Path) -> Resul
                 name.push_str(&"x".repeat(40 + rng.below(190)));
             }
             let fresh = format!("{dir}/{name}");
-            match rng.below(10) {
+            match rng.below(15) {
                 0 | 1 => {
                     model.insert(fresh.clone(), None);
                     ops.push(Op::Mkdir(fresh));
@@ -136,6 +138,39 @@ pub fn run(image: &Path, seed: u64, transactions: usize, mirror: &Path) -> Resul
                         ops.push(Op::Remove(victim));
                     }
                 }
+                10..=12 if !files.is_empty() => {
+                    // Overwrite part of a file, append to it, or write past its end.
+                    let path = files[rng.below(files.len())].clone();
+                    let contents = model.get_mut(&path).unwrap().as_mut().unwrap();
+                    let offset = match rng.below(4) {
+                        0 => contents.len(),
+                        1 => contents.len() + rng.below(10_000),
+                        _ => rng.below(contents.len() + 1),
+                    };
+                    let length = match rng.below(4) {
+                        0 => 1 + rng.below(20),
+                        1 => 4096 * (1 + rng.below(4)),
+                        _ => rng.below(60_000),
+                    };
+                    let data: Vec<u8> = (0..length).map(|_| rng.next() as u8).collect();
+                    if contents.len() < offset + length {
+                        contents.resize(offset + length, 0);
+                    }
+                    contents[offset..offset + length].copy_from_slice(&data);
+                    ops.push(Op::Write(path, offset as u64, data));
+                }
+                13 | 14 if !files.is_empty() => {
+                    let path = files[rng.below(files.len())].clone();
+                    let contents = model.get_mut(&path).unwrap().as_mut().unwrap();
+                    let size = match rng.below(5) {
+                        0 => 0,
+                        1 => contents.len() / 4096 * 4096,
+                        2 => contents.len() + rng.below(9000),
+                        _ => rng.below(contents.len() + 1),
+                    };
+                    contents.resize(size, 0);
+                    ops.push(Op::Truncate(path, size as u64));
+                }
                 _ if !files.is_empty() => {
                     let from = files[rng.below(files.len())].clone();
                     let data = model.remove(&from).unwrap();
@@ -165,6 +200,14 @@ pub fn run(image: &Path, seed: u64, transactions: usize, mirror: &Path) -> Resul
                             let (dir, name) = split(path);
                             let parent = t.resolve(dir)?;
                             t.remove(parent, name)?;
+                        }
+                        Op::Write(path, offset, data) => {
+                            let ino = t.resolve(path)?;
+                            t.write(ino, *offset, data)?;
+                        }
+                        Op::Truncate(path, size) => {
+                            let ino = t.resolve(path)?;
+                            t.truncate(ino, *size)?;
                         }
                         Op::Rename(from, to) => {
                             let ((dir, name), (new_dir, new_name)) = (split(from), split(to));

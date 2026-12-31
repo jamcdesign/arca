@@ -658,3 +658,218 @@ impl Txn<'_> {
         Ok(ino)
     }
 }
+
+const I_TYPE_REG: u16 = S_IFREG;
+const INODE_SPARSE: u64 = 0x200;
+const UF_COMPRESSED: u32 = 0x20;
+const XF_DATA_DEPENDENT: u8 = 0x01;
+
+/// One extent of a data stream, in blocks: where it starts in the file, how
+/// long it is and where it is on disk.
+#[derive(Clone, Copy)]
+struct Extent {
+    logical: u64,
+    blocks: u64,
+    physical: u64,
+}
+
+impl Txn<'_> {
+    fn extent_key(stream: u64, logical_block: u64, block_size: u64) -> Vec<u8> {
+        let mut key = jkey(stream, T_FILE_EXTENT);
+        key.extend_from_slice(&(logical_block * block_size).to_le_bytes());
+        key
+    }
+
+    /// The extents of a stream whose contents this writer may change: gap-free
+    /// from the start, without holes, flags or encryption.
+    fn plain_extents(&mut self, stream: u64) -> Result<Vec<Extent>> {
+        let block_size = self.block_size as u64;
+        let mut extents = Vec::new();
+        let mut next = 0;
+        for (key, value) in self.fs_records(stream, T_FILE_EXTENT)? {
+            if value.len() != 24 || key.len() != 16 {
+                return Err(corrupt("file extent"));
+            }
+            let (bytes, flags, physical) = (u64_at(&value, 0) & 0x00FF_FFFF_FFFF_FFFF, u64_at(&value, 0) >> 56, u64_at(&value, 8));
+            if flags != 0 || physical == 0 || u64_at(&value, 16) != 0 || bytes == 0 || bytes % block_size != 0 || u64_at(&key, 8) != next * block_size {
+                return Err(refuse("the file has holes or extents of a kind this writer does not change"));
+            }
+            extents.push(Extent { logical: next, blocks: bytes / block_size, physical });
+            next += bytes / block_size;
+        }
+        Ok(extents)
+    }
+
+    /// A regular file whose contents may change, with its inode and its stream's
+    /// size, or an error saying why not.
+    fn writable_file(&mut self, ino: u64) -> Result<(Vec<u8>, u64)> {
+        let inode = self.inode(ino)?;
+        if u16_at(&inode, I_MODE) & S_IFMT != I_TYPE_REG {
+            return Err(Error::Unsupported("not a regular file".into()));
+        }
+        let flags = u64_at(&inode, I_FLAGS);
+        if ino < FIRST_USER_ID || flags & (INODE_PRIVATE | INODE_DIR_STATS | INODE_SPARSE) != 0 || u32_at(&inode, I_BSD_FLAGS) & (IMMUTABLE | UF_COMPRESSED) != 0 {
+            return Err(refuse("the file is compressed, sparse, locked or managed by macOS"));
+        }
+        let parent = self.inode(u64_at(&inode, I_PARENT))?;
+        if u64_at(&parent, I_FLAGS) & INODE_DIR_STATS != 0 {
+            return Err(refuse("the file's folder keeps size statistics"));
+        }
+        let mut key = jkey(ino, T_XATTR);
+        key.extend_from_slice(&18u16.to_le_bytes());
+        key.extend_from_slice(b"com.apple.decmpfs\0");
+        if self.fs_get(&key)?.is_some() {
+            return Err(refuse("the file is compressed"));
+        }
+        let stream = u64_at(&inode, I_PRIVATE);
+        let fields = xfields(&inode)?;
+        let size = match (fields.iter().find(|f| f.0 == XF_DSTREAM), self.fs_get(&jkey(stream, T_DSTREAM_ID))?) {
+            (Some(field), Some(count)) if field.2.len() == 40 && count.len() == 4 && u32_at(&count, 0) == 1 => u64_at(&field.2, 0),
+            (None, None) => 0,
+            _ => return Err(refuse("the file shares its contents with a clone")),
+        };
+        Ok((inode, size))
+    }
+
+    /// Stores the inode of a file whose contents changed.
+    fn finish_data_change(&mut self, ino: u64, mut inode: Vec<u8>, size: u64, written: u64) -> Result<()> {
+        let now = self.vol().now;
+        let block_size = self.block_size as u64;
+        let stream = u64_at(&inode, I_PRIVATE);
+        let allocated: u64 = self.plain_extents(stream)?.iter().map(|e| e.blocks * block_size).sum();
+        let mut fields = xfields(&inode)?;
+        // Fields that describe the old contents and that this writer does not
+        // understand must go.
+        fields.retain(|f| f.1 & XF_DATA_DEPENDENT == 0 || f.0 == XF_NAME || f.0 == XF_DSTREAM);
+        match fields.iter_mut().find(|f| f.0 == XF_DSTREAM) {
+            Some(field) => {
+                put_u64(&mut field.2, 0, size);
+                put_u64(&mut field.2, 8, allocated);
+                let total = u64_at(&field.2, 24).wrapping_add(written);
+                put_u64(&mut field.2, 24, total);
+            }
+            None => {
+                let mut stream_field = vec![0u8; 40];
+                put_u64(&mut stream_field, 0, size);
+                put_u64(&mut stream_field, 8, allocated);
+                put_u64(&mut stream_field, 24, written);
+                let at = fields.iter().position(|f| f.0 > XF_DSTREAM).unwrap_or(fields.len());
+                fields.insert(at, (XF_DSTREAM, 0x20, stream_field));
+                self.fs_edit(Edit::Insert(&jkey(stream, T_DSTREAM_ID), &1u32.to_le_bytes()))?;
+            }
+        }
+        put_u64(&mut inode, I_MOD_TIME, now);
+        put_u64(&mut inode, I_CHANGE_TIME, now);
+        let generation = u32_at(&inode, I_GENERATION).wrapping_add(1);
+        put_u32(&mut inode, I_GENERATION, generation);
+        self.put_inode(ino, &with_xfields(&inode, &fields))
+    }
+
+    /// Takes blocks `from..to` of a stream out of its extents and releases
+    /// them. Extents that only partly overlap are cut.
+    fn unmap(&mut self, stream: u64, extents: &[Extent], from: u64, to: u64) -> Result<()> {
+        let block_size = self.block_size as u64;
+        for e in extents {
+            let (cut_from, cut_to) = (e.logical.max(from), (e.logical + e.blocks).min(to));
+            if cut_from >= cut_to {
+                continue;
+            }
+            let key = Self::extent_key(stream, e.logical, block_size);
+            let piece = |blocks: u64, physical: u64| {
+                let mut value = vec![0u8; 24];
+                put_u64(&mut value, 0, blocks * block_size);
+                put_u64(&mut value, 8, physical);
+                value
+            };
+            if e.logical < cut_from {
+                self.fs_edit(Edit::Replace { old: &key, key: &key, value: &piece(cut_from - e.logical, e.physical) })?;
+            } else {
+                self.fs_edit(Edit::Remove(&key))?;
+            }
+            if cut_to < e.logical + e.blocks {
+                let rest = Self::extent_key(stream, cut_to, block_size);
+                self.fs_edit(Edit::Insert(&rest, &piece(e.logical + e.blocks - cut_to, e.physical + (cut_to - e.logical))))?;
+            }
+            self.put_phys(e.physical + (cut_from - e.logical), cut_to - cut_from)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `data` at byte `offset` of a file, growing it if needed. The
+    /// blocks touched are written to new places, so the old contents stay whole
+    /// until the transaction commits.
+    pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<()> {
+        let (inode, old_size) = self.writable_file(ino)?;
+        let end = offset.checked_add(data.len() as u64).ok_or_else(|| refuse("file too large"))?;
+        if data.is_empty() && offset <= old_size {
+            return Ok(());
+        }
+        let block_size = self.block_size as u64;
+        let stream = u64_at(&inode, I_PRIVATE);
+        let extents = self.plain_extents(stream)?;
+        let mapped: u64 = extents.iter().map(|e| e.blocks).sum();
+        // From the first byte that changes (the old end of file, if the write
+        // starts beyond it) to the last.
+        let first = offset.min(old_size) / block_size;
+        let last = end.div_ceil(block_size);
+
+        let mut contents = vec![0u8; ((last - first) * block_size) as usize];
+        for block in first..last.min(mapped) {
+            // Old bytes count only up to the old end of file: whatever lies
+            // after it in the last block is stale and must read as zero.
+            let valid = old_size.saturating_sub(block * block_size).min(block_size) as usize;
+            if valid == 0 {
+                break;
+            }
+            let e = extents.iter().find(|e| block >= e.logical && block < e.logical + e.blocks).ok_or_else(|| corrupt("file extents"))?;
+            let physical = e.physical + (block - e.logical);
+            let old = match self.blocks.get(&physical) {
+                Some(data) => data.clone(),
+                None => self.c.read_block(physical)?,
+            };
+            let at = ((block - first) * block_size) as usize;
+            contents[at..at + valid].copy_from_slice(&old[..valid]);
+        }
+        let at = (offset - first * block_size) as usize;
+        contents[at..at + data.len()].copy_from_slice(data);
+
+        self.unmap(stream, &extents, first, last)?;
+        let mut done = first;
+        while done < last {
+            let (start, count) = self.alloc(last - done)?;
+            for i in 0..count {
+                let from = ((done + i - first) * block_size) as usize;
+                self.blocks.insert(start + i, contents[from..from + block_size as usize].to_vec());
+            }
+            let mut extent = vec![0u8; 24];
+            put_u64(&mut extent, 0, count * block_size);
+            put_u64(&mut extent, 8, start);
+            self.fs_edit(Edit::Insert(&Self::extent_key(stream, done, block_size), &extent))?;
+            let mut reference = vec![0u8; 20];
+            put_u64(&mut reference, 0, count | KIND_NEW << 60);
+            put_u64(&mut reference, 8, stream);
+            put_u32(&mut reference, 16, 1);
+            self.extentref_edit(Edit::Insert(&jkey(start, T_EXTENT), &reference))?;
+            self.count_blocks(count as i64);
+            done += count;
+        }
+        self.finish_data_change(ino, inode, old_size.max(end), data.len() as u64)
+    }
+
+    /// Sets the size of a file. Growing fills with zeros.
+    pub fn truncate(&mut self, ino: u64, size: u64) -> Result<()> {
+        let (inode, old_size) = self.writable_file(ino)?;
+        if size == old_size {
+            return Ok(());
+        }
+        if size > old_size {
+            // Writing nothing at the new end zero-fills everything before it.
+            return self.write(ino, size, &[]);
+        }
+        let block_size = self.block_size as u64;
+        let stream = u64_at(&inode, I_PRIVATE);
+        let extents = self.plain_extents(stream)?;
+        self.unmap(stream, &extents, size.div_ceil(block_size), u64::MAX)?;
+        self.finish_data_change(ino, inode, size, 0)
+    }
+}
