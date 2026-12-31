@@ -147,3 +147,64 @@ fn a_power_cut_at_any_point_leaves_a_valid_checkpoint() {
     let reader = Container::open(Box::new(MemSource(wrong_order))).unwrap();
     assert_eq!(reader.xid(), xid, "a reader fell for a checkpoint whose objects were never written");
 }
+
+// ---- releasing queued blocks ------------------------------------------------
+
+fn apply(image: Vec<u8>, commit: &Commit) -> Vec<u8> {
+    let mut device = Memory(image);
+    commit.apply(&mut device).unwrap();
+    device.0
+}
+
+#[test]
+fn queued_blocks_return_to_the_free_space() {
+    let before = fixture();
+    let (xid, free, queued_main, queued_ip) = {
+        let c = open(&before);
+        let s = Spaceman::load(&c).unwrap();
+        (c.xid(), s.free_count, s.queued_main, s.queued_ip)
+    };
+    println!("fixture: free {free}, queued main {queued_main}, queued ip {queued_ip}");
+
+    let first = apply(before.clone(), &arca_write::plan_release(&open(&before)).unwrap());
+    assert_healthy(&first, xid + 1);
+    let s = Spaceman::load(&open(&first)).unwrap();
+    assert_eq!(s.free_count, free + queued_main);
+    assert_eq!(s.queued_main, 0);
+    println!("after one: free {}, queued ip {}", s.free_count, s.queued_ip);
+
+    // The blocks the first release freed in the internal pool go next, and then
+    // there is nothing left to do.
+    let second = apply(first.clone(), &arca_write::plan_release(&open(&first)).unwrap());
+    assert_healthy(&second, xid + 2);
+    let s = Spaceman::load(&open(&second)).unwrap();
+    assert_eq!((s.free_count, s.queued_main, s.queued_ip), (free + queued_main, 0, 0));
+
+    let mut image = second;
+    for n in 3..=40 {
+        image = apply(image.clone(), &arca_write::plan_release(&open(&image)).unwrap());
+        assert_healthy(&image, xid + n);
+    }
+    let s = Spaceman::load(&open(&image)).unwrap();
+    assert_eq!((s.free_count, s.queued_main, s.queued_ip), (free + queued_main, 0, 0));
+}
+
+#[test]
+fn a_power_cut_while_releasing_leaves_the_old_checkpoint() {
+    let before = fixture();
+    let xid = open(&before).xid();
+    let commit = arca_write::plan_release(&open(&before)).unwrap();
+    let size = commit.block_size as usize;
+    for cut in 0..=commit.phase_a.len() {
+        let mut prefix = before.clone();
+        let mut suffix = before.clone();
+        for w in &commit.phase_a[..cut] {
+            prefix[w.block as usize * size..][..w.data.len()].copy_from_slice(&w.data);
+        }
+        for w in &commit.phase_a[cut..] {
+            suffix[w.block as usize * size..][..w.data.len()].copy_from_slice(&w.data);
+        }
+        assert_healthy(&prefix, xid);
+        assert_healthy(&suffix, xid);
+    }
+}
