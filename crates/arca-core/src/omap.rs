@@ -1,6 +1,9 @@
 //! Object maps: translate a virtual object id and transaction id into a block
 //! address. See docs/apfs-read-spec.md section 4.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use crate::btree::{self, Children, Node, Tree};
 use crate::container::Container;
 use crate::object::{
@@ -20,8 +23,12 @@ const OMAP_VAL_NOHEADER: u32 = 0x8;
 const OMAP_KEY_LEN: usize = 16;
 const OMAP_VAL_LEN: usize = 16;
 
+/// Answers kept in memory. A checkpoint never changes, so neither do they.
+const RESOLVED_LIMIT: usize = 1_000_000;
+
 pub struct Omap {
     tree: Tree,
+    resolved: Mutex<HashMap<(u64, u64), OmapEntry>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +63,24 @@ impl Omap {
             return Err(Error::Corrupt("object map tree root has the wrong id".into()));
         }
         let tree = Tree::new(Node::parse(root_block)?, OMAP_KEY_LEN, OMAP_VAL_LEN)?;
-        Ok(Omap { tree })
+        Ok(Omap { tree, resolved: Mutex::new(HashMap::new()) })
     }
 
     /// The newest version of object `oid` written at or before transaction `xid`.
     pub fn lookup(&self, c: &Container, oid: u64, xid: u64) -> Result<OmapEntry> {
+        if let Some(entry) = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).get(&(oid, xid)) {
+            return Ok(*entry);
+        }
+        let entry = self.search(c, oid, xid)?;
+        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        if resolved.len() >= RESOLVED_LIMIT {
+            resolved.clear();
+        }
+        resolved.insert((oid, xid), entry);
+        Ok(entry)
+    }
+
+    fn search(&self, c: &Container, oid: u64, xid: u64) -> Result<OmapEntry> {
         let not_found = || Error::NotFound(format!("object {oid:#x} in object map"));
         let cmp = |key: &[u8]| -> Result<std::cmp::Ordering> {
             if key.len() < OMAP_KEY_LEN {

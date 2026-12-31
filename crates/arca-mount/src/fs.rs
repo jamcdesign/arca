@@ -34,7 +34,7 @@ const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 const UF_HIDDEN: u32 = 0x8000;
 const MAX_LINK_DEPTH: u32 = 16;
 /// Directory listings kept in memory, counted in entries.
-const LISTING_CACHE_ENTRIES: usize = 400_000;
+const LISTING_CACHE_ENTRIES: usize = 4_000_000;
 /// 100 ns ticks between 1601 and 1970.
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 

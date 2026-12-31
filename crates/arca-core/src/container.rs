@@ -137,7 +137,7 @@ impl NxSuperblock {
 const MAX_DESC_BLOCKS: u32 = 1 << 16;
 
 /// Verified metadata blocks kept in memory, at most this many.
-const CACHE_BLOCKS: usize = 8192;
+const CACHE_BLOCKS: usize = 131_072;
 
 pub struct Container {
     source: Box<dyn BlockSource>,

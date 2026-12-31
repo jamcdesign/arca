@@ -394,7 +394,7 @@ impl Txn<'_> {
 
     /// Creates a folder, or a file holding `data`, in directory `parent`.
     /// Returns its inode number.
-    pub fn create(&mut self, parent: u64, name: &str, data: Option<&[u8]>) -> Result<u64> {
+    fn create_inner(&mut self, parent: u64, name: &str, data: Option<&[u8]>) -> Result<u64> {
         let parent_inode = self.writable_dir(parent)?;
         let key = self.dir_key(parent, name)?;
         if self.lookup(parent, name)?.is_some() {
@@ -536,7 +536,7 @@ impl Txn<'_> {
     }
 
     /// Deletes the file or empty folder called `name` in directory `parent`.
-    pub fn remove(&mut self, parent: u64, name: &str) -> Result<()> {
+    fn remove_inner(&mut self, parent: u64, name: &str) -> Result<()> {
         let parent_inode = self.writable_dir(parent)?;
         let (key, entry) = self.lookup(parent, name)?.ok_or_else(|| Error::NotFound(name.to_string()))?;
         let ino = u64_at(&entry, 0);
@@ -567,7 +567,17 @@ impl Txn<'_> {
                 if value.len() != 4 + 48 {
                     return Err(corrupt("extended attribute stream"));
                 }
-                self.drop_stream(u64_at(&value, 4))?;
+                // Its stream may be shared with a copy of the file made on macOS.
+                let id = u64_at(&value, 4);
+                let id_key = jkey(id, T_DSTREAM_ID);
+                match self.fs_get(&id_key)? {
+                    Some(count) if count.len() == 4 && u32_at(&count, 0) == 1 => {
+                        self.drop_stream(id)?;
+                        self.fs_edit(Edit::Remove(&id_key))?;
+                    }
+                    Some(_) => return Err(refuse("the file shares an attribute with a clone")),
+                    None => self.drop_stream(id)?,
+                }
             }
             self.fs_edit(Edit::Remove(&xattr_key))?;
         }
@@ -595,7 +605,7 @@ impl Txn<'_> {
     }
 
     /// Renames or moves an item. The destination name must be free.
-    pub fn rename(&mut self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<()> {
+    fn rename_inner(&mut self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<()> {
         let now = self.vol().now;
         self.writable_dir(parent)?;
         self.writable_dir(new_parent)?;
@@ -798,10 +808,10 @@ impl Txn<'_> {
     /// Writes `data` at byte `offset` of a file, growing it if needed. The
     /// blocks touched are written to new places, so the old contents stay whole
     /// until the transaction commits.
-    pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<()> {
+    fn write_inner(&mut self, ino: u64, offset: u64, data: &[u8], rewrite_tail: bool) -> Result<()> {
         let (inode, old_size) = self.writable_file(ino)?;
         let end = offset.checked_add(data.len() as u64).ok_or_else(|| refuse("file too large"))?;
-        if data.is_empty() && offset <= old_size {
+        if data.is_empty() && offset <= old_size && !(rewrite_tail && offset == old_size && offset % self.block_size as u64 != 0) {
             return Ok(());
         }
         let block_size = self.block_size as u64;
@@ -857,19 +867,62 @@ impl Txn<'_> {
     }
 
     /// Sets the size of a file. Growing fills with zeros.
-    pub fn truncate(&mut self, ino: u64, size: u64) -> Result<()> {
+    fn truncate_inner(&mut self, ino: u64, size: u64) -> Result<()> {
         let (inode, old_size) = self.writable_file(ino)?;
         if size == old_size {
             return Ok(());
         }
         if size > old_size {
             // Writing nothing at the new end zero-fills everything before it.
-            return self.write(ino, size, &[]);
+            return self.write_inner(ino, size, &[], false);
         }
         let block_size = self.block_size as u64;
         let stream = u64_at(&inode, I_PRIVATE);
         let extents = self.plain_extents(stream)?;
         self.unmap(stream, &extents, size.div_ceil(block_size), u64::MAX)?;
-        self.finish_data_change(ino, inode, size, 0)
+        self.finish_data_change(ino, inode, size, 0)?;
+        // The rest of the last block must not keep the bytes that were cut off.
+        self.write_inner(ino, size, &[], true)
+    }
+}
+
+impl Txn<'_> {
+    /// Marks the transaction as unusable when an operation stops half-way, so
+    /// that it can never be committed.
+    fn guard<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    /// Creates a folder (`data` None) or a file with these contents.
+    pub fn create(&mut self, parent: u64, name: &str, data: Option<&[u8]>) -> Result<u64> {
+        let result = self.create_inner(parent, name, data);
+        self.guard(result)
+    }
+
+    /// Deletes the file or empty folder called `name` in directory `parent`.
+    pub fn remove(&mut self, parent: u64, name: &str) -> Result<()> {
+        let result = self.remove_inner(parent, name);
+        self.guard(result)
+    }
+
+    /// Renames or moves an item. The destination name must be free.
+    pub fn rename(&mut self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<()> {
+        let result = self.rename_inner(parent, name, new_parent, new_name);
+        self.guard(result)
+    }
+
+    /// Writes `data` at byte `offset` of a file, growing it if needed.
+    pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<()> {
+        let result = self.write_inner(ino, offset, data, false);
+        self.guard(result)
+    }
+
+    /// Sets the size of a file. Growing fills with zeros.
+    pub fn truncate(&mut self, ino: u64, size: u64) -> Result<()> {
+        let result = self.truncate_inner(ino, size);
+        self.guard(result)
     }
 }

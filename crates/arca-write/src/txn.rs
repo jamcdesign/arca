@@ -128,6 +128,8 @@ pub struct Txn<'a> {
     alloc_hint: u64,
     /// The volume being changed, once one is.
     pub(crate) vol: Option<crate::vol::Vol>,
+    /// Set when an operation stopped half-way: nothing of this transaction may be written.
+    pub(crate) failed: bool,
 }
 
 pub(crate) fn corrupt(what: impl Into<String>) -> Error {
@@ -209,7 +211,7 @@ impl<'a> Txn<'a> {
             return Err(corrupt("checkpoint without ephemeral objects"));
         }
         let next_oid = u64_at(&old, NX_NEXT_OID);
-        Ok(Txn { c, xid, block_size, old_sb: old, next_oid, ephemerals, blocks: HashMap::new(), objects: HashSet::new(), space: None, fresh: HashSet::new(), alloc_hint: 0, vol: None })
+        Ok(Txn { c, xid, block_size, old_sb: old, next_oid, ephemerals, blocks: HashMap::new(), objects: HashSet::new(), space: None, fresh: HashSet::new(), alloc_hint: 0, vol: None, failed: false })
     }
 
     fn ephemeral(&self, oid: u64) -> Result<usize> {
@@ -760,6 +762,9 @@ impl<'a> Txn<'a> {
 
     /// Turns the transaction into the list of blocks to write.
     pub fn commit(mut self) -> Result<Commit> {
+        if self.failed {
+            return Err(crate::refuse("an operation of this transaction failed half-way"));
+        }
         self.finish_volume()?;
         self.finish_space()?;
         let sb = self.c.superblock();

@@ -20,7 +20,8 @@ mod fs;
 mod ui;
 
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
@@ -99,10 +100,35 @@ struct Mounted {
     label: String,
     total: u64,
     free: u64,
+    /// Tells the background reader of names to stop.
+    stop_warming: Arc<AtomicBool>,
+    warming: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Reads every folder name of a freshly mounted drive once, in the background,
+/// so that later searches and listings are answered from memory. It only reads.
+fn warm_names(root: String, stop: Arc<AtomicBool>) {
+    let mut pending = vec![PathBuf::from(root)];
+    while let Some(dir) = pending.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
 }
 
 impl Drop for Mounted {
     fn drop(&mut self) {
+        // The background reader must be gone before the drive is.
+        self.stop_warming.store(true, Ordering::Relaxed);
+        if let Some(reader) = self.warming.take() {
+            let _ = reader.join();
+        }
         // Unmounts and frees the file system, the only borrower of the container.
         self.host.take();
         // SAFETY: the pointer came from Box::into_raw and nothing borrows it now.
@@ -117,7 +143,7 @@ impl Drop for Mounted {
 fn mount(container: Container, slot: u32, mount_point: &str) -> AnyResult<Mounted> {
     let container_ptr = Box::into_raw(Box::new(container));
     // From here on `mounted` owns the container and frees it on every path.
-    let mut mounted = Mounted { host: None, container: container_ptr, root: None, label: String::new(), total: 0, free: 0 };
+    let mut mounted = Mounted { host: None, container: container_ptr, root: None, label: String::new(), total: 0, free: 0, stop_warming: Arc::new(AtomicBool::new(false)), warming: None };
     // SAFETY: the box is freed only by `Mounted::drop`, after the file system that
     // borrows it is gone.
     let container: &'static Container = unsafe { &*container_ptr };
@@ -157,6 +183,8 @@ fn mount(container: Container, slot: u32, mount_point: &str) -> AnyResult<Mounte
     if root.len() == 2 && root.ends_with(':') {
         let root = format!(r"{root}\");
         eject::announce_drive(&root, true);
+        let (path, stop) = (root.clone(), mounted.stop_warming.clone());
+        mounted.warming = std::thread::Builder::new().name("names".into()).spawn(move || warm_names(path, stop)).ok();
         mounted.root = Some(root);
     }
     Ok(mounted)
