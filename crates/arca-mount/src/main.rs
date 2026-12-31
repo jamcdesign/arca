@@ -17,6 +17,7 @@
 
 mod eject;
 mod fs;
+mod setup;
 mod ui;
 
 use std::io::Write;
@@ -396,6 +397,29 @@ fn run() -> AnyResult<()> {
     let stop_file = take("--stop-file").map(PathBuf::from);
     if let Some(log) = take("--log") {
         open_log(std::path::Path::new(&log));
+    }
+
+    // A plain double-click: get what is needed, then watch for disks.
+    if args.is_empty() {
+        if !setup::is_admin() {
+            if !setup::relaunch_as_admin() {
+                setup::message("Arca necesita permiso de administrador para leer los discos.");
+            }
+            return Ok(());
+        }
+        if !setup::winfsp_installed() {
+            if let Err(e) = setup::install_winfsp() {
+                setup::message(&e);
+                return Ok(());
+            }
+        }
+        args.push("--watch".into());
+    }
+    if args == ["--watch"] && setup::already_running() {
+        if stop_file.is_none() {
+            setup::message("Arca ya está en marcha: búscala junto al reloj.");
+        }
+        return Ok(());
     }
 
     // WinFsp's library lives in its own folder under Program Files (x86).

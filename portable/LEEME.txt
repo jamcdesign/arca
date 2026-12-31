@@ -1,0 +1,13 @@
+﻿ARCA - usar discos APFS (de Mac) en Windows
+
+1. Copia esta carpeta entera a donde quieras (un pendrive sirve).
+2. Haz doble clic en Arca.exe y acepta el permiso de administrador.
+   La primera vez en cada PC instala WinFsp (el instalador va en esta carpeta).
+3. Conecta el disco: aparece solo en el Explorador con su letra.
+   Arca queda junto al reloj; desde ahi se expulsa el disco o se cierra.
+
+Los discos se abren en solo lectura: se puede abrir, copiar y buscar,
+pero no guardar ni borrar en ellos.
+
+Windows puede avisar de "editor desconocido" porque Arca no lleva firma de pago.
+Codigo fuente: https://github.com/jamcdesign/arca
