@@ -77,6 +77,9 @@ const FREE_QUEUE_SUBTYPE: u32 = 9;
 const GHOST: u16 = 0xFFFF;
 /// Records put in one node. A node has room for a few more.
 const NODE_CAPACITY: usize = 140;
+/// Internal-pool blocks that releasing old ranges always leaves for the rest of
+/// the transaction.
+const IP_RESERVE: u64 = 16;
 
 /// A freed range waiting in a queue: the transaction that freed it, its first
 /// block and its length.
@@ -567,6 +570,12 @@ impl<'a> Txn<'a> {
                 len += 1;
             }
             let start = chunk * per_chunk + first;
+            // The main bitmap must never hand out the internal pool: it holds
+            // the bitmaps themselves.
+            let (pool, pool_len) = (self.space().ip_base, self.space().ip_block_count);
+            if start < pool + pool_len && start + len > pool {
+                return Err(corrupt("the internal pool is marked free in the main bitmap"));
+            }
             self.chunk_bits(start, len, true)?;
             self.alloc_hint = chunk;
             for block in start..start + len {
@@ -688,21 +697,27 @@ impl<'a> Txn<'a> {
                 return Err(corrupt("main free queue record"));
             }
             let end = start + count;
-            if !full {
-                // Worst case: one bitmap and one chunk-info block per chunk not
-                // yet copied in this transaction.
-                let chunks = (start / per_chunk..=(end - 1) / per_chunk).filter(|c| !self.space().chunk_bitmaps.contains_key(c)).count();
-                let cibs = (start / per_chunk / per_cib..=(end - 1) / per_chunk / per_cib).filter(|c| !self.space().cibs.contains_key(c)).count();
-                let need = chunks + cibs;
-                full = self.space().freed[QUEUE_IP].len() + need > capacity || need as u64 > self.ip_free_blocks();
-            }
             if full {
                 self.space().kept[QUEUE_MAIN].push(record);
                 continue;
             }
+            // Chunk by chunk, for as long as there is room: each chunk not yet
+            // copied in this transaction costs up to one bitmap and one chunk-info
+            // block of the internal pool, and each of those a queue record. Part
+            // of the queue and some of the pool stay free for the changes that
+            // follow in this transaction. What does not fit stays queued, so one
+            // huge range can never block the queue: it is released over several
+            // transactions.
             let mut at = start;
             while at < end {
-                let stop = ((at / per_chunk + 1) * per_chunk).min(end);
+                let chunk = at / per_chunk;
+                let need = usize::from(!self.space().chunk_bitmaps.contains_key(&chunk)) + usize::from(!self.space().cibs.contains_key(&(chunk / per_cib)));
+                if self.space().freed[QUEUE_IP].len() + need > capacity - (capacity / 8).max(16) || need as u64 + (ip_count / 16).min(IP_RESERVE) > self.ip_free_blocks() {
+                    full = true;
+                    self.space().kept[QUEUE_MAIN].push((freed_in, at, end - at));
+                    break;
+                }
+                let stop = ((chunk + 1) * per_chunk).min(end);
                 self.chunk_bits(at, stop - at, false)?;
                 at = stop;
             }
@@ -718,6 +733,7 @@ impl<'a> Txn<'a> {
         let spaceman = space.spaceman;
         let freed = [merge(std::mem::take(&mut space.freed[0])), merge(std::mem::take(&mut space.freed[1]))];
         let kept = std::mem::take(&mut space.kept);
+        let bitmap_blocks = space.ip_bitmap.len();
         let dirty: Vec<(usize, Vec<u8>)> =
             space.ip_bitmap.iter().enumerate().filter(|(i, _)| space.ip_dirty[*i]).map(|(i, b)| (i, b.clone())).collect();
         for queue in [QUEUE_IP, QUEUE_MAIN] {
@@ -739,7 +755,9 @@ impl<'a> Txn<'a> {
             let old = u16_at(sm, slots + i * 2) as usize;
             let tail = u16_at(sm, SM_IP_BM_FREE_TAIL) as usize;
             let new = u16_at(sm, SM_IP_BM_FREE_HEAD) as usize;
-            if old >= ring || tail >= ring || new >= ring || new == old || u16_at(sm, next + old * 2) != GHOST {
+            // The slot taken must not hold the live copy of any bitmap block.
+            let in_use = (0..bitmap_blocks).any(|j| u16_at(sm, slots + j * 2) as usize == new);
+            if old >= ring || tail >= ring || new >= ring || new == old || in_use || u16_at(sm, next + old * 2) != GHOST {
                 return Err(corrupt("internal pool bitmap free list"));
             }
             put_u16(sm, next + tail * 2, old as u16);

@@ -3,5 +3,5 @@ target/
 *.img
 *.sparseimage
 /imagenes
-/portable/*.exe
-/portable/*.msi
+/Arca.exe
+/winfsp-*.msi

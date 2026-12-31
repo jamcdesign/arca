@@ -50,7 +50,10 @@ const INODE_NO_RSRC_FORK: u64 = 0x8000;
 const XF_NAME: u8 = 4;
 const XF_DSTREAM: u8 = 8;
 const XF_DIR_STATS_KEY: u8 = 10;
-const IMMUTABLE: u32 = 0x2 | 0x4 | 0x2_0000 | 0x4_0000;
+/// Locked items, and files whose contents are not on this disk (dataless).
+const IMMUTABLE: u32 = 0x2 | 0x4 | 0x2_0000 | 0x4_0000 | 0x4000_0000;
+/// Set while macOS is in the middle of cutting a file short.
+const INODE_BEING_TRUNCATED: u64 = 0x4;
 
 const S_IFMT: u16 = 0o170000;
 const S_IFDIR: u16 = 0o040000;
@@ -164,6 +167,11 @@ impl Txn<'_> {
         if u32_at(&reaper, 0x40) & 0x2 != 0 || u64_at(&reaper, 0x30) != u64_at(&reaper, 0x38) {
             return Err(refuse("the container is still deleting a volume or a snapshot"));
         }
+        // A reap list may exist, but it must be empty.
+        let list = u64_at(&reaper, 0x30);
+        if list != 0 && u32_at(&self.c.read_ephemeral(list)?, 0x30) != 0 {
+            return Err(refuse("the container has deletions waiting to be finished by macOS"));
+        }
         let parsed = self.c.volumes()?.into_iter().find(|v| v.fs_index == fs_index).ok_or_else(|| Error::NotFound(format!("volume {fs_index}")))?;
         parsed.check_readable()?;
         if parsed.incompatible_features & !0x9 != 0 || parsed.incompatible_features & 0x9 == 0 || parsed.readonly_compatible_features != 0 {
@@ -199,6 +207,10 @@ impl Txn<'_> {
         let mut sb = self.c.read_object(old_block)?.to_vec();
         if u64_at(&sb, 8) != oid || sb.len() != self.block_size {
             return Err(corrupt("volume superblock"));
+        }
+        // Reserved space and size limits are rules this writer does not enforce.
+        if u64_at(&sb, 0x48) != 0 || u64_at(&sb, 0x50) != 0 {
+            return Err(refuse("the volume has reserved space or a size limit"));
         }
         // Reverts, encryption changes, sealed or grouped volumes.
         let zero = |at: usize| u64_at(&sb, at) == 0;
@@ -544,7 +556,7 @@ impl Txn<'_> {
         let mode = u16_at(&inode, I_MODE) & S_IFMT;
         let is_dir = mode == S_IFDIR;
         let fields = xfields(&inode)?;
-        if ino < FIRST_USER_ID || entry.len() != 18 || u64_at(&inode, I_FLAGS) & (INODE_PRIVATE | INODE_DIR_STATS) != 0 || fields.iter().any(|f| f.0 == XF_DIR_STATS_KEY) {
+        if ino < FIRST_USER_ID || entry.len() != 18 || u64_at(&inode, I_FLAGS) & (INODE_PRIVATE | INODE_DIR_STATS | INODE_BEING_TRUNCATED) != 0 || fields.iter().any(|f| f.0 == XF_DIR_STATS_KEY) {
             return Err(refuse("this item is managed by macOS or has several names"));
         }
         if u32_at(&inode, I_BSD_FLAGS) & IMMUTABLE != 0 {
@@ -612,7 +624,7 @@ impl Txn<'_> {
         let (key, mut entry) = self.lookup(parent, name)?.ok_or_else(|| Error::NotFound(name.to_string()))?;
         let ino = u64_at(&entry, 0);
         let mut inode = self.inode(ino)?;
-        if ino < FIRST_USER_ID || entry.len() != 18 || u64_at(&inode, I_FLAGS) & (INODE_PRIVATE | INODE_DIR_STATS | 0x20_0000) != 0 {
+        if ino < FIRST_USER_ID || entry.len() != 18 || u64_at(&inode, I_FLAGS) & (INODE_PRIVATE | INODE_DIR_STATS | INODE_BEING_TRUNCATED | 0x20_0000) != 0 || u32_at(&inode, I_BSD_FLAGS) & IMMUTABLE != 0 {
             return Err(refuse("this item is managed by macOS or has several names"));
         }
         let new_key = self.dir_key(new_parent, new_name)?;
@@ -718,7 +730,7 @@ impl Txn<'_> {
             return Err(Error::Unsupported("not a regular file".into()));
         }
         let flags = u64_at(&inode, I_FLAGS);
-        if ino < FIRST_USER_ID || flags & (INODE_PRIVATE | INODE_DIR_STATS | INODE_SPARSE) != 0 || u32_at(&inode, I_BSD_FLAGS) & (IMMUTABLE | UF_COMPRESSED) != 0 {
+        if ino < FIRST_USER_ID || flags & (INODE_PRIVATE | INODE_DIR_STATS | INODE_SPARSE | INODE_BEING_TRUNCATED) != 0 || u32_at(&inode, I_BSD_FLAGS) & (IMMUTABLE | UF_COMPRESSED) != 0 {
             return Err(refuse("the file is compressed, sparse, locked or managed by macOS"));
         }
         let parent = self.inode(u64_at(&inode, I_PARENT))?;
