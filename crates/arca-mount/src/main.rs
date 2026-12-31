@@ -64,6 +64,11 @@ use winfsp::host::{FileSystemHost, VolumeParams};
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// A line for the log, from the other modules.
+pub(crate) fn report(text: &str) {
+    say!("{text}");
+}
+
 /// Disk numbers looked at in watch mode.
 const MAX_DRIVES: u32 = 32;
 /// After Windows asks for a disk, wait this long before looking at disks again:
@@ -144,7 +149,8 @@ impl Drop for Mounted {
 }
 
 /// Mounts volume `slot` of `container` at `mount_point`.
-fn mount(container: Container, slot: u32, mount_point: &str) -> AnyResult<Mounted> {
+fn mount(container: Container, slot: u32, mount_point: &str, writer: Option<fs::Writer>) -> AnyResult<Mounted> {
+    let writable = writer.is_some();
     let container_ptr = Box::into_raw(Box::new(container));
     // From here on `mounted` owns the container and frees it on every path.
     let mut mounted = Mounted { host: None, container: container_ptr, root: None, label: String::new(), total: 0, free: 0, stop_warming: Arc::new(AtomicBool::new(false)), warming: None };
@@ -170,17 +176,17 @@ fn mount(container: Container, slot: u32, mount_point: &str) -> AnyResult<Mounte
         .case_sensitive_search(!sb.is_case_insensitive())
         .case_preserved_names(true)
         .unicode_on_disk(true)
-        .read_only_volume(true)
+        .read_only_volume(!writable)
         // Nothing on a read-only volume changes, so Windows may cache all it likes.
-        .file_info_timeout(u32::MAX);
+        .file_info_timeout(if writable { 0 } else { u32::MAX });
 
-    let context = fs::ArcaFs::new(volume, container);
+    let context = fs::ArcaFs::new(volume, container, writer);
     let host = FileSystemHost::<fs::ArcaFs>::new(params, context)
         .map_err(|e| format!("WinFsp could not create the file system: {e:?}"))?;
     let host = mounted.host.insert(host);
     host.mount(mount_point).map_err(|e| format!("could not mount at {mount_point}: {e:?}"))?;
     host.start().map_err(|e| format!("could not start: {e:?}"))?;
-    say!("\"{label}\" mounted read-only at {mount_point}");
+    say!("\"{label}\" mounted {} at {mount_point}", if writable { "for writing" } else { "read-only" });
 
     // "E:" or "\\.\E:" -> "E:\"
     let root = mount_point.strip_prefix(r"\\.\").unwrap_or(mount_point);
@@ -225,7 +231,7 @@ fn mount_disk(n: u32) -> Vec<Mounted> {
                 .and_then(|mut s| (index < s.len()).then(|| s.swap_remove(index)))
                 .map(Container::open);
             let Some(Ok(container)) = container else { continue };
-            match mount(container, v.fs_index, &format!(r"\\.\{letter}:")) {
+            match mount(container, v.fs_index, &format!(r"\\.\{letter}:"), None) {
                 Ok(mounted) => mounts.push(mounted),
                 Err(e) => say!("disk {n}: volume \"{}\" not mounted: {e}", v.name),
             }
@@ -338,7 +344,7 @@ fn watch(stop_file: Option<PathBuf>) -> AnyResult<()> {
 }
 
 /// Mounts one volume of one image or disk and waits.
-fn single(image: &str, mount_point: &str, name: Option<&str>, stop_file: Option<PathBuf>) -> AnyResult<()> {
+fn single(image: &str, mount_point: &str, name: Option<&str>, stop_file: Option<PathBuf>, write: bool) -> AnyResult<()> {
     let mut chosen = None;
     for source in container_sources(image)? {
         let container = Container::open(source)?;
@@ -356,7 +362,31 @@ fn single(image: &str, mount_point: &str, name: Option<&str>, stop_file: Option<
         }
     }
     let (container, slot) = chosen.ok_or("no readable APFS volume found")?;
-    let mut mounted = Some(mount(container, slot, mount_point)?);
+    let writer = match write {
+        false => None,
+        true => {
+            // Writing is for disk image files only, and only where the image's
+            // first container and first volume are the ones mounted: that is
+            // what a transaction changes.
+            if image.starts_with(r"\\") || !std::fs::metadata(image)?.is_file() {
+                return Err("writing is only possible on disk image files, never on a disk".into());
+            }
+            let first = Container::open(container_sources(image)?.remove(0))?;
+            if first.superblock().uuid != container.superblock().uuid || first.volumes()?.first().map(|v| v.fs_index) != Some(slot) {
+                return Err("writing needs the first volume of the image's first container".into());
+            }
+            let path = image.to_owned();
+            Some(fs::Writer {
+                image: PathBuf::from(image),
+                fs_index: slot,
+                reopen: Box::new(move || {
+                    let mut sources = container_sources(&path).map_err(|e| arca_core::Error::Corrupt(e.to_string()))?;
+                    Container::open(sources.remove(0))
+                }),
+            })
+        }
+    };
+    let mut mounted = Some(mount(container, slot, mount_point, writer)?);
     let mut device = match image.starts_with(r"\\.\") {
         true => Some(std::fs::File::open(image)?),
         false => None,
@@ -398,6 +428,13 @@ fn run() -> AnyResult<()> {
     if let Some(log) = take("--log") {
         open_log(std::path::Path::new(&log));
     }
+    let write = match args.iter().position(|a| a == "--write") {
+        Some(at) => {
+            args.remove(at);
+            true
+        }
+        None => false,
+    };
 
     // A plain double-click: get what is needed, then watch for disks.
     if args.is_empty() {
@@ -431,7 +468,7 @@ fn run() -> AnyResult<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--watch"] => watch(stop_file),
         ["--preview", dir] => Ok(ui::preview(std::path::Path::new(dir))?),
-        [image, mount_point] => single(image, mount_point, name.as_deref(), stop_file),
+        [image, mount_point] => single(image, mount_point, name.as_deref(), stop_file, write),
         _ => Err("usage: arca-mount <image> <mount-point> [--volume NAME] [--stop-file PATH]\n       arca-mount --watch [--stop-file PATH]".into()),
     }
 }

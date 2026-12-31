@@ -30,6 +30,7 @@ name = "arca-mount"
 version = "0.1.0"
 dependencies = [
  "arca-core",
+ "arca-write",
  "winfsp",
  "winfsp-sys",
 ]

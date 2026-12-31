@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 arca-core = { path = "../arca-core" }
+arca-write = { path = "../arca-write" }
 winfsp = "0.13.3"
 winfsp-sys = "0.12.2"
 
