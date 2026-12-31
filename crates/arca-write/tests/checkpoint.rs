@@ -208,3 +208,74 @@ fn a_power_cut_while_releasing_leaves_the_old_checkpoint() {
         assert_healthy(&suffix, xid);
     }
 }
+// ---- changing files -----------------------------------------------------------
+
+fn file_changes(image: &[u8]) -> Commit {
+    arca_write::plan_changes(&open(image), 1_798_000_000_000_000_000, |t| {
+        let folder = t.create(2, "Diseños 2027", None)?;
+        t.create(folder, "flyer.psd", Some(&vec![7u8; 10_000]))?;
+        t.create(2, "vacío.txt", Some(&[]))?;
+        t.rename(folder, "flyer.psd", 2, "Flyer final.psd")?;
+        t.remove(2, "DISEÑOS 2027")
+    })
+    .unwrap()
+}
+
+#[test]
+fn files_are_created_renamed_and_removed() {
+    let before = fixture();
+    let xid = open(&before).xid();
+    let after = apply(before.clone(), &file_changes(&before));
+    assert_healthy(&after, xid + 1);
+    let c = open(&after);
+    let volume = Volume::open(&c, 0).unwrap();
+    let entries = volume.read_dir(2).unwrap();
+    let file = entries.iter().find(|e| e.name == "Flyer final.psd").expect("renamed file");
+    assert!(entries.iter().any(|e| e.name == "vacío.txt"));
+    assert!(!entries.iter().any(|e| e.name == "Diseños 2027"));
+    let inode = volume.inode(file.file_id).unwrap();
+    let mut data = vec![0u8; 20_000];
+    let n = volume.read_file(&inode, 0, &mut data).unwrap();
+    assert_eq!(&data[..n], &vec![7u8; 10_000][..]);
+
+    // And again on top of it: what one transaction frees, the next can reuse.
+    let mut image = after;
+    for n in 2..=30 {
+        let commit = arca_write::plan_changes(&open(&image), 1_798_000_000_000_000_000 + n, |t| {
+            t.remove(2, "flyer FINAL.psd")?;
+            t.create(2, "Flyer final.psd", Some(&vec![n as u8; 9_000 + n as usize * 700])).map(|_| ())
+        })
+        .unwrap();
+        image = apply(image, &commit);
+        assert_healthy(&image, xid + n);
+    }
+}
+
+#[test]
+fn a_power_cut_while_changing_files_leaves_the_old_files() {
+    let before = fixture();
+    let xid = open(&before).xid();
+    let names = |image: &[u8]| {
+        let c = open(image);
+        let mut names: Vec<String> = Volume::open(&c, 0).unwrap().read_dir(2).unwrap().into_iter().map(|e| e.name).collect();
+        names.sort();
+        names
+    };
+    let original = names(&before);
+    let commit = file_changes(&before);
+    let size = commit.block_size as usize;
+    for cut in 0..=commit.phase_a.len() {
+        let mut prefix = before.clone();
+        let mut suffix = before.clone();
+        for w in &commit.phase_a[..cut] {
+            prefix[w.block as usize * size..][..w.data.len()].copy_from_slice(&w.data);
+        }
+        for w in &commit.phase_a[cut..] {
+            suffix[w.block as usize * size..][..w.data.len()].copy_from_slice(&w.data);
+        }
+        assert_healthy(&prefix, xid);
+        assert_healthy(&suffix, xid);
+        assert_eq!(names(&prefix), original);
+        assert_eq!(names(&suffix), original);
+    }
+}

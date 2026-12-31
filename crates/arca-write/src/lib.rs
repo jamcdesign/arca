@@ -7,7 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod names;
+mod tree;
 pub mod txn;
+mod vol;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -85,6 +88,16 @@ pub fn plan_empty_checkpoint(c: &Container) -> Result<Commit> {
 pub fn plan_release(c: &Container) -> Result<Commit> {
     let mut txn = Txn::begin(c)?;
     txn.release_old()?;
+    txn.commit()
+}
+
+/// A transaction that changes files of the container's first volume. `now` is
+/// the time in nanoseconds since 1970.
+pub fn plan_changes(c: &Container, now: u64, changes: impl FnOnce(&mut Txn) -> Result<()>) -> Result<Commit> {
+    let index = c.volumes()?.first().map(|v| v.fs_index).ok_or_else(|| Error::NotFound("a volume".into()))?;
+    let mut txn = Txn::begin(c)?;
+    txn.open_volume(index, now)?;
+    changes(&mut txn)?;
     txn.commit()
 }
 

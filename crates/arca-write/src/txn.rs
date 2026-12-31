@@ -109,21 +109,28 @@ struct Space {
 }
 
 pub struct Txn<'a> {
-    c: &'a Container,
-    xid: u64,
-    block_size: usize,
+    pub(crate) c: &'a Container,
+    pub(crate) xid: u64,
+    pub(crate) block_size: usize,
     /// The superblock this transaction is built on.
-    old_sb: Vec<u8>,
-    next_oid: u64,
+    pub(crate) old_sb: Vec<u8>,
+    pub(crate) next_oid: u64,
     ephemerals: Vec<Ephemeral>,
     /// Blocks outside the checkpoint areas that this transaction writes.
-    blocks: HashMap<u64, Vec<u8>>,
+    pub(crate) blocks: HashMap<u64, Vec<u8>>,
     /// Which of them are objects, to be checksummed at commit.
-    objects: HashSet<u64>,
+    pub(crate) objects: HashSet<u64>,
     space: Option<Space>,
+    /// Main-device blocks taken in this transaction: they may be rewritten in
+    /// place, since no checkpoint refers to them yet.
+    pub(crate) fresh: HashSet<u64>,
+    /// Chunk where the last allocation succeeded.
+    alloc_hint: u64,
+    /// The volume being changed, once one is.
+    pub(crate) vol: Option<crate::vol::Vol>,
 }
 
-fn corrupt(what: impl Into<String>) -> Error {
+pub(crate) fn corrupt(what: impl Into<String>) -> Error {
     Error::Corrupt(what.into())
 }
 
@@ -202,7 +209,7 @@ impl<'a> Txn<'a> {
             return Err(corrupt("checkpoint without ephemeral objects"));
         }
         let next_oid = u64_at(&old, NX_NEXT_OID);
-        Ok(Txn { c, xid, block_size, old_sb: old, next_oid, ephemerals, blocks: HashMap::new(), objects: HashSet::new(), space: None })
+        Ok(Txn { c, xid, block_size, old_sb: old, next_oid, ephemerals, blocks: HashMap::new(), objects: HashSet::new(), space: None, fresh: HashSet::new(), alloc_hint: 0, vol: None })
     }
 
     fn ephemeral(&self, oid: u64) -> Result<usize> {
@@ -477,6 +484,7 @@ impl<'a> Txn<'a> {
         let index = found.ok_or_else(|| refuse("the space manager's internal pool is full"))?;
         let base = space.ip_base;
         self.ip_bit(index, true)?;
+        self.fresh.insert(base + index);
         Ok(base + index)
     }
 
@@ -509,9 +517,86 @@ impl<'a> Txn<'a> {
         Ok(new)
     }
 
-    /// Marks `count` blocks from `start`, all in one chunk, as free in the main
-    /// bitmap. They must be marked used.
-    fn release_in_chunk(&mut self, start: u64, count: u64) -> Result<()> {
+    /// A chunk-info block as this transaction sees it.
+    fn cib_view(&self, index: u64) -> Result<std::sync::Arc<Vec<u8>>> {
+        let space = self.space.as_ref().expect("space manager loaded");
+        if let Some(block) = space.cibs.get(&index) {
+            return Ok(std::sync::Arc::new(self.blocks[block].clone()));
+        }
+        let sm = &self.ephemerals[space.spaceman].data;
+        let slot = u32_at(sm, SM_ADDR_OFFSET) as usize + index as usize * 8;
+        if index >= u32_at(sm, SM_CIB_COUNT) as u64 || slot + 8 > sm.len() {
+            return Err(corrupt("chunk-info block index"));
+        }
+        self.c.read_object(u64_at(sm, slot))
+    }
+
+    /// Takes up to `want` free blocks in one run from the main device and marks
+    /// them used. Returns the first block and how many were taken.
+    pub(crate) fn alloc(&mut self, want: u64) -> Result<(u64, u64)> {
+        let (per_chunk, per_cib, spaceman) = {
+            let s = self.space();
+            (s.blocks_per_chunk, s.chunks_per_cib, s.spaceman)
+        };
+        let chunk_count = u64_at(&self.ephemerals[spaceman].data, 0x38);
+        for step in 0..chunk_count {
+            let chunk = (self.alloc_hint + step) % chunk_count;
+            let cib = self.cib_view(chunk / per_cib)?;
+            let entry = CIB_ENTRIES + (chunk % per_cib) as usize * CHUNK_INFO_LEN;
+            if (chunk % per_cib) as u32 >= u32_at(&cib, 0x24) || entry + CHUNK_INFO_LEN > cib.len() {
+                return Err(corrupt(format!("chunk {chunk}")));
+            }
+            let (blocks, free, address) = (u32_at(&cib, entry + 16) as u64, u32_at(&cib, entry + 20), u64_at(&cib, entry + 24));
+            if free == 0 || blocks > per_chunk {
+                continue;
+            }
+            let copied = self.space().chunk_bitmaps.get(&chunk).copied();
+            let bitmap = match copied {
+                Some(block) => Some(self.blocks[&block].clone()),
+                None if address == 0 => None,
+                None => Some(self.c.read_block(address)?),
+            };
+            let used = |bit: u64| bitmap.as_ref().is_some_and(|b| b[(bit / 8) as usize] >> (bit % 8) & 1 == 1);
+            let Some(first) = (0..blocks).find(|&bit| !used(bit)) else {
+                return Err(corrupt(format!("chunk {chunk} claims free blocks it does not have")));
+            };
+            let mut len = 1;
+            while len < want && first + len < blocks && !used(first + len) {
+                len += 1;
+            }
+            let start = chunk * per_chunk + first;
+            self.chunk_bits(start, len, true)?;
+            self.alloc_hint = chunk;
+            for block in start..start + len {
+                self.fresh.insert(block);
+            }
+            return Ok((start, len));
+        }
+        Err(Error::Unsupported("the disk is full".into()))
+    }
+
+    /// One block for a new object or a new copy of one.
+    pub(crate) fn alloc_one(&mut self) -> Result<u64> {
+        Ok(self.alloc(1)?.0)
+    }
+
+    /// Puts a range in the free queue of this transaction. Its blocks stay
+    /// marked as used until a later transaction releases them, so the previous
+    /// checkpoint stays whole.
+    pub(crate) fn free(&mut self, start: u64, count: u64) {
+        for block in start..start + count {
+            self.blocks.remove(&block);
+            self.objects.remove(&block);
+            self.fresh.remove(&block);
+        }
+        let space = self.space();
+        let queue = if start >= space.ip_base && start < space.ip_base + space.ip_block_count { QUEUE_IP } else { QUEUE_MAIN };
+        space.freed[queue].push((start, count));
+    }
+
+    /// Marks `count` blocks from `start`, all in one chunk, as used or as free
+    /// in the main bitmap. They must be in the other state.
+    fn chunk_bits(&mut self, start: u64, count: u64, used: bool) -> Result<()> {
         let (per_chunk, per_cib) = (self.space().blocks_per_chunk, self.space().chunks_per_cib);
         let chunk = start / per_chunk;
         let cib = self.writable_cib(chunk / per_cib)?;
@@ -524,34 +609,42 @@ impl<'a> Txn<'a> {
             Some(&block) => block,
             None => {
                 let old = u64_at(&info, 24);
-                if old == 0 {
-                    return Err(corrupt("a queued block lies in a chunk that is entirely free"));
-                }
-                let bitmap = self.c.read_block(old)?;
+                let bitmap = match old {
+                    // A chunk that was entirely free has no bitmap yet.
+                    0 if used => vec![0u8; self.block_size],
+                    0 => return Err(corrupt("a queued block lies in a chunk that is entirely free")),
+                    _ => self.c.read_block(old)?,
+                };
                 let new = self.ip_alloc()?;
                 self.blocks.insert(new, bitmap);
                 let space = self.space();
-                space.freed[QUEUE_IP].push((old, 1));
+                if old != 0 {
+                    space.freed[QUEUE_IP].push((old, 1));
+                }
                 space.chunk_bitmaps.insert(chunk, new);
                 new
             }
         };
+        if start % per_chunk + count > u32_at(&info, 16) as u64 {
+            return Err(corrupt("range past the end of its chunk"));
+        }
         let bitmap = self.blocks.get_mut(&bitmap_block).expect("bitmap cached");
         for bit in (start % per_chunk) as usize..(start % per_chunk + count) as usize {
-            if bitmap[bit / 8] >> (bit % 8) & 1 == 0 {
-                return Err(corrupt("a queued block is already marked free"));
+            if (bitmap[bit / 8] >> (bit % 8) & 1 == 1) == used {
+                return Err(corrupt("the allocation bitmap disagrees with the transaction"));
             }
             bitmap[bit / 8] ^= 1 << (bit % 8);
         }
         let xid = self.xid;
+        let adjust = |have: u64| if used { have.checked_sub(count) } else { have.checked_add(count) };
         let cib_data = self.blocks.get_mut(&cib).expect("chunk-info block cached");
         put_u64(cib_data, entry, xid);
-        let free = u32_at(cib_data, entry + 20) as u64 + count;
+        let free = adjust(u32_at(cib_data, entry + 20) as u64).ok_or_else(|| corrupt("free count of a chunk"))?;
         put_u32(cib_data, entry + 20, free as u32);
         put_u64(cib_data, entry + 24, bitmap_block);
         let spaceman = self.space().spaceman;
         let sm = &mut self.ephemerals[spaceman].data;
-        let total = u64_at(sm, SM_FREE_COUNT) + count;
+        let total = adjust(u64_at(sm, SM_FREE_COUNT)).ok_or_else(|| corrupt("free count of the container"))?;
         put_u64(sm, SM_FREE_COUNT, total);
         Ok(())
     }
@@ -608,7 +701,7 @@ impl<'a> Txn<'a> {
             let mut at = start;
             while at < end {
                 let stop = ((at / per_chunk + 1) * per_chunk).min(end);
-                self.release_in_chunk(at, stop - at)?;
+                self.chunk_bits(at, stop - at, false)?;
                 at = stop;
             }
         }
@@ -658,6 +751,7 @@ impl<'a> Txn<'a> {
             put_u16(sm, slots + i * 2, new as u16);
             put_u64(sm, xids + i * 8, xid);
             self.blocks.insert(ring_base + new as u64, bitmap);
+            self.fresh.insert(ring_base + new as u64);
         }
         Ok(())
     }
@@ -666,6 +760,7 @@ impl<'a> Txn<'a> {
 
     /// Turns the transaction into the list of blocks to write.
     pub fn commit(mut self) -> Result<Commit> {
+        self.finish_volume()?;
         self.finish_space()?;
         let sb = self.c.superblock();
         let block_size = self.block_size;
@@ -684,6 +779,12 @@ impl<'a> Txn<'a> {
         let mut blocks: Vec<(u64, Vec<u8>)> = std::mem::take(&mut self.blocks).into_iter().collect();
         blocks.sort_unstable_by_key(|b| b.0);
         for (block, mut data) in blocks {
+            // The last line of defence: only blocks this transaction took from
+            // the free space may be written. Anything else could belong to the
+            // checkpoint on disk.
+            if !self.fresh.contains(&block) {
+                return Err(corrupt(format!("the transaction would overwrite block {block}, which it does not own")));
+            }
             if in_areas(block) || block >= sb.block_count || data.len() != block_size {
                 return Err(corrupt("a block of the transaction is out of place"));
             }
